@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+
+# 배포 설정에 API 키가 들어 있다
+config.json
+
+*.wav
+*.mp3
+*.flac
+*.m4a
+
+deploy/ec2/node_modules/
+deploy/ec2/cdk.out/
+deploy/ec2/cdk.context.json
+deploy/ec2/*.js
+deploy/ec2/*.d.ts
+!deploy/ec2/bin/
+!deploy/ec2/lib/
+!deploy/ec2/scripts/

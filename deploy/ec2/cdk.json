@@ -1,0 +1,19 @@
+{
+  "app": "npx tsx bin/cdk-app.ts",
+  "context": {
+    "model": "CohereLabs/cohere-transcribe-2.0-vllm",
+    "instance_type": "g6.xlarge",
+    "availability_zone": "",
+    "subnet_id": "",
+    "volume_size_gb": 100,
+    "port": 8000,
+    "allowed_cidr": "0.0.0.0/0",
+    "max_num_seqs": 64,
+    "max_num_batched_tokens": 16384,
+    "gpu_memory_utilization": 0.9,
+    "serve_args": "",
+    "vllm_image": "vllm/vllm-openai:cohere-asr-v2",
+    "api_key": "",
+    "hf_token": ""
+  }
+}

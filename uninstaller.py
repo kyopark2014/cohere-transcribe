@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Cohere Transcribe 2 EC2 삭제 스크립트.
+
+CloudFormation 스택(EC2, 보안 그룹, IAM 역할)을 삭제하고 config.json 의 배포 필드를 정리합니다.
+CDK 앱을 거치지 않고 스택을 직접 삭제하므로 Node.js 없이도 동작합니다.
+(CDKToolkit 부트스트랩 스택은 다른 CDK 프로젝트와 공유되므로 삭제하지 않습니다.)
+
+실행:
+  python uninstaller.py
+  python uninstaller.py --yes
+  python uninstaller.py --region ap-northeast-2 --yes
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import boto3
+from botocore.exceptions import ClientError, NoCredentialsError
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = SCRIPT_DIR / "config.json"
+STACK_NAME = "cohere-transcribe-ec2"
+DEFAULT_REGION = "ap-northeast-2"
+
+DEPLOYED_FIELDS = (
+    "stack_arn", "instance_id", "public_ip", "private_ip", "security_group_id",
+    "base_url", "transcriptions_url", "subnet_id", "deployed_at",
+)
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def load_config() -> dict[str, Any]:
+    if not CONFIG_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError as exc:
+        log(f"config.json 파싱 실패: {exc}")
+        return {}
+
+
+def save_config(config: dict[str, Any]) -> None:
+    CONFIG_PATH.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(CONFIG_PATH, 0o600)
+
+
+def stack_status(cfn: Any) -> str | None:
+    try:
+        status = cfn.describe_stacks(StackName=STACK_NAME)["Stacks"][0]["StackStatus"]
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in {"ValidationError", "ResourceNotFoundException"}:
+            return None
+        raise
+    return None if status == "DELETE_COMPLETE" else status
+
+
+def confirm(prompt: str, *, assume_yes: bool) -> bool:
+    if assume_yes:
+        return True
+    try:
+        return input(f"{prompt} [y/N]: ").strip().lower() in {"y", "yes"}
+    except EOFError:
+        return False
+
+
+def clear_deployed_fields(config: dict[str, Any]) -> None:
+    ec2 = config.get("ec2")
+    if isinstance(ec2, dict):
+        for key in DEPLOYED_FIELDS:
+            ec2.pop(key, None)
+        ec2["status"] = "Deleted"
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Cohere Transcribe 2 EC2 삭제")
+    p.add_argument("--region", help="AWS 리전 (기본: config > 세션 > ap-northeast-2)")
+    p.add_argument("-y", "--yes", action="store_true", help="확인 없이 삭제")
+    args = p.parse_args(argv)
+    os.chdir(SCRIPT_DIR)
+
+    log("=" * 60)
+    log("cohere-transcribe — EC2 삭제")
+    log("=" * 60)
+
+    try:
+        config = load_config()
+        region = args.region or config.get("region") or boto3.Session().region_name or DEFAULT_REGION
+        cfn = boto3.client("cloudformation", region_name=region)
+        account_id = boto3.client("sts", region_name=region).get_caller_identity()["Account"]
+        log(f"account : {account_id}")
+        log(f"region  : {region}")
+        log(f"stack   : {STACK_NAME}")
+
+        status = stack_status(cfn)
+        if status is None:
+            log("스택이 없거나 이미 삭제되었습니다.")
+        else:
+            if not confirm(f"스택 '{STACK_NAME}' ({status}) 과 EC2 인스턴스를 삭제할까요?", assume_yes=args.yes):
+                log("취소됨")
+                return 1
+            cfn.delete_stack(StackName=STACK_NAME)
+            log("삭제 진행 중... (보통 1~3분)")
+            cfn.get_waiter("stack_delete_complete").wait(
+                StackName=STACK_NAME, WaiterConfig={"Delay": 10, "MaxAttempts": 90}
+            )
+            # 삭제 실패 시 waiter 가 예외를 던지므로 여기 도달하면 성공.
+
+        clear_deployed_fields(config)
+        config["region"] = region
+        config["account_id"] = account_id
+        save_config(config)
+    except NoCredentialsError:
+        log("Error: AWS 자격 증명을 찾을 수 없습니다.")
+        return 1
+    except (ClientError, OSError) as exc:
+        log(f"Error: {exc}")
+        return 1
+    except Exception as exc:  # boto3 WaiterError 등: 삭제 실패는 config 를 건드리지 않고 알린다.
+        log(f"Error: 스택 삭제가 완료되지 않았습니다 — 콘솔에서 {STACK_NAME} 이벤트를 확인하세요. ({exc})")
+        return 1
+
+    log("\n" + "=" * 60)
+    log("삭제 완료")
+    log("=" * 60)
+    log(f"config  : {CONFIG_PATH}")
+    log("재설치   : python installer.py")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,23 @@
+{
+  "name": "cohere-transcribe-ec2",
+  "version": "0.1.0",
+  "description": "CDK app that deploys Cohere Transcribe 2 (ASR) with vLLM on Amazon EC2",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc --noEmit",
+    "cdk": "cdk"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "aws-cdk": "2.1145.0",
+    "tsx": "^4.23.15",
+    "typescript": "7.0.2"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "2.273.0",
+    "constructs": "^10.8.1"
+  }
+}

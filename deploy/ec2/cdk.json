@@ -3,6 +3,8 @@
   "context": {
     "model": "CohereLabs/cohere-transcribe-2.0-vllm",
     "instance_type": "g6.xlarge",
+    "spot": "false",
+    "spot_max_price": "",
     "availability_zone": "",
     "subnet_id": "",
     "volume_size_gb": 100,

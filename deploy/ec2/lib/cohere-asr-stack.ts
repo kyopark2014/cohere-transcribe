@@ -1,9 +1,9 @@
 import * as fs from "fs";
 import * as path from "path";
-import { CfnOutput, RemovalPolicy, Stack, StackProps, Tags } from "aws-cdk-lib";
+import { Aspects, CfnOutput, RemovalPolicy, Stack, StackProps, Tags } from "aws-cdk-lib";
 import * as ec2 from "aws-cdk-lib/aws-ec2";
 import * as iam from "aws-cdk-lib/aws-iam";
-import { Construct } from "constructs";
+import { Construct, IConstruct } from "constructs";
 
 /** installer.py / uninstaller.py 와 동일한 고정 스택 이름. */
 export const STACK_NAME = "cohere-transcribe-ec2";
@@ -42,6 +42,8 @@ export class CohereAsrEc2Stack extends Stack {
     const vllmImage = String(ctx("vllm_image") || "vllm/vllm-openai:cohere-asr-v2");
     const availabilityZone = String(ctx("availability_zone") || "").trim();
     const subnetId = String(ctx("subnet_id") || "").trim();
+    const useSpot = ["true", "1"].includes(String(ctx("spot") || "false").toLowerCase());
+    const spotMaxPrice = String(ctx("spot_max_price") || "").trim();
 
     if (availabilityZone && !availabilityZone.startsWith(this.region)) {
       throw new Error(
@@ -142,8 +144,29 @@ export class CohereAsrEc2Stack extends Stack {
       detailedMonitoring: false,
     });
 
+    // Spot: CDK Instance 는 Spot 옵션을 받지 않는다. requireImdsv2 가 synth 시점에 만드는
+    // Launch Template 에 넣어야 하므로, 템플릿이 생긴 뒤 방문하는 Aspect 로 override 한다.
+    // one-time + terminate: 중단되면 인스턴스가 사라지므로 재설치가 필요하다 (테스트 용도).
+    if (useSpot) {
+      Aspects.of(this).add({
+        visit: (node: IConstruct) => {
+          if (node instanceof ec2.CfnLaunchTemplate) {
+            node.addPropertyOverride("LaunchTemplateData.InstanceMarketOptions", {
+              MarketType: "spot",
+              SpotOptions: {
+                SpotInstanceType: "one-time",
+                InstanceInterruptionBehavior: "terminate",
+                ...(spotMaxPrice ? { MaxPrice: spotMaxPrice } : {}),
+              },
+            });
+          }
+        },
+      });
+    }
+
     instance.instance.applyRemovalPolicy(RemovalPolicy.DESTROY);
     Tags.of(instance).add("Name", STACK_NAME);
+    Tags.of(instance).add("Spot", useSpot ? "true" : "false");
     Tags.of(instance).add("Project", "cohere-transcribe");
 
     new CfnOutput(this, "InstanceId", { value: instance.instanceId });
@@ -153,6 +176,7 @@ export class CohereAsrEc2Stack extends Stack {
     new CfnOutput(this, "AvailabilityZone", {
       value: availabilityZone || instance.instanceAvailabilityZone,
     });
+    new CfnOutput(this, "Spot", { value: useSpot ? "true" : "false" });
     new CfnOutput(this, "Port", { value: String(port) });
     new CfnOutput(this, "BaseUrl", {
       value: `http://${instance.instancePublicIp}:${port}/v1`,

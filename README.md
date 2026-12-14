@@ -10,11 +10,12 @@ OpenAI 호환 `/v1/audio/transcriptions` API로 테스트하는 프로젝트입�
 3. [EC2 인스턴스 선택](#ec2-인스턴스-선택)
 4. [빠른 시작](#빠른-시작)
 5. [테스트](#테스트)
-6. [구성](#구성)
-7. [보안과 비용](#보안과-비용)
-8. [문제 해결](#문제-해결)
-9. [검증 상태](#검증-상태)
-10. [참고 자료](#참고-자료)
+6. [테스트 결과](#테스트-결과)
+7. [구성](#구성)
+8. [보안과 비용](#보안과-비용)
+9. [문제 해결](#문제-해결)
+10. [검증 상태](#검증-상태)
+11. [참고 자료](#참고-자료)
 
 ## 모델 조사
 
@@ -65,7 +66,7 @@ Cohere와 Cohere Labs가 공개한 음성 인식(ASR) 모델입니다. 2026년 3
 
 ## EC2 인스턴스 선택
 
-가중치는 bf16 기준 2B 약 4GB, Nano 약 1GB라서 24GB GPU 한 장이면 충분합니다. 기본값은 **g6.xlarge**입니다. inkling2와 같은 방식으로 On-Demand를 씁니다.
+가중치는 bf16 기준 2B 약 4GB, Nano 약 1GB라서 24GB GPU 한 장이면 충분합니다. 기본값은 **g6.xlarge**이고, 기본은 On-Demand입니다. 용량이 부족하면 `--spot`으로 Spot을 쓸 수 있습니다(아래 [Spot 사용](#spot-사용) 참고).
 
 | 인스턴스 | GPU | 용도 |
 |---|---|---|
@@ -92,6 +93,20 @@ python installer.py --region us-east-1              # 다른 리전
 python installer.py --instance-type g5.xlarge       # 다른 인스턴스
 python installer.py --allowed-cidr 203.0.113.10/32  # 접속 허용 IP 직접 지정
 ```
+
+### Spot 사용
+
+```bash
+python installer.py --region us-west-2 --spot                  # Spot (one-time, 중단 시 terminate)
+python installer.py --spot --spot-max-price 0.5                # 상한 가격($/hr) 지정
+```
+
+- On-Demand 용량이 부족할 때 Spot으로 확보되는 경우가 있습니다. 실제로 us-west-2에서 g6.xlarge On-Demand는 2b, 2a에서 용량 부족으로 실패했고, Spot은 2c에서 확보됐습니다.
+- Spot은 AWS가 회수하면 인스턴스가 사라집니다(`terminate`). 이 프로젝트는 테스트용이므로 중단되면 `python installer.py --spot`으로 다시 설치하세요.
+- 용량 부족 시 설치 스크립트가 다른 AZ로 재시도합니다. 한 AZ만 쓰려면 `--availability-zone`과 `--lock-az`를 함께 지정하세요.
+- 용량 여유는 `aws ec2 get-spot-placement-scores`로 가늠할 수 있습니다. 점수는 Spot 기준 간접 지표이며 On-Demand 용량을 보장하지 않습니다.
+
+### 설치 과정
 
 설치 스크립트가 하는 일은 다음과 같습니다.
 
@@ -128,6 +143,29 @@ curl -s http://<PUBLIC_IP>:8000/v1/audio/transcriptions \
   -H "Authorization: Bearer <API_KEY>" \
   -F model=cohere -F language=ko -F file=@sample.wav
 ```
+
+## 테스트 결과
+
+2026-12-15, us-west-2c의 g6.xlarge **Spot** 인스턴스에서 측정했습니다. 클라이언트는 한국의 Mac이라 지연에 대륙 간 네트워크 왕복이 포함됩니다. 음성은 macOS TTS(Yuna)로 만든 합성음입니다(`samples/texts.tsv`).
+
+| 샘플 | 길이 | CER | 평균 지연 (n=3) | RTFx |
+|---|---:|---:|---:|---:|
+| 짧은 문장 | 1.8초 | 0.00% | 1.00초 | 1.8 |
+| 뉴스체 | 8.3초 | 0.00% | 0.98초 | 8.5 |
+| 기술 용어 | 5.5초 | 0.00% | 0.84초 | 6.6 |
+| 한영 혼용 | 7.1초 | 0.00% | 1.01초 | 7.0 |
+
+- 네 샘플 모두 정답과 일치했습니다. 한영 혼용 문장에서 `g6`, `vLLM`을 `G6`, `VLLM`으로 인식해 대소문자만 달랐고, CER은 대소문자를 구분하지 않아 0%입니다.
+- 1.8초 클립도 `--language` 없이 한국어로 감지했습니다.
+- `--timestamps`로 한국어 단어 단위 시각이 나왔습니다(예: `아마존 0.08–0.48`, `웹 0.48–0.8`). 모델 카드는 한국어 타임스탬프를 평가하지 않았다고 하므로, 정확도는 따로 검증한 것이 아닙니다.
+- 지연은 오디오 길이와 거의 무관하게 약 1초였습니다. 요청당 고정 오버헤드가 크기 때문입니다.
+
+### 이 결과의 한계
+
+- **합성음입니다.** 깨끗한 TTS 음성이라 소음, 억양, 여러 화자, 전화 음질에서의 정확도를 보여 주지 않습니다. 실제 녹음으로 다시 측정하세요.
+- 샘플이 4개뿐이라 통계적 의미는 없습니다.
+- 긴 오디오, 동시 요청 처리량, `--max-num-seqs 64`의 적절성은 측정하지 않았습니다.
+- 지연은 서버 내부 시간이 아니라 클라이언트 왕복 시간입니다.
 
 ## 구성
 
@@ -169,11 +207,17 @@ cohere-transcribe/
 
 ## 검증 상태
 
-- 정적 검사 완료: Python 문법, `test_asr.py`의 CER과 multipart 인코딩 단위 확인, CDK `tsc` 타입 검사, `cdk synth`(g6.xlarge, IMDSv2 required 확인)
-- **실제 배포와 추론은 아직 실행하지 않았습니다.** 따라서 다음은 첫 배포에서 확인이 필요합니다.
-  - `vllm/vllm-openai:cohere-asr-v2` 이미지가 L4(24GB)에서 정상 기동하는지, 그리고 `--max-num-seqs 64` 설정이 적절한지
-  - 서울 리전에서 g6.xlarge 용량 확보 여부 (설치 스크립트가 제공 AZ를 조회해 재시도하지만 용량까지 보장하지는 않습니다)
-  - 한국어 실제 CER과 처리 속도 (L4 수치는 모델 카드에 없습니다. 카드의 RTFx는 H100 기준입니다.)
+- **확인됨:** us-west-2c의 g6.xlarge Spot 인스턴스에 실제로 배포했고, `vllm/vllm-openai:cohere-asr-v2` 이미지가 L4에서 기동해 `/v1/audio/transcriptions`가 동작했습니다. 한국어 합성음 4개를 모두 정확히 인식했습니다([테스트 결과](#테스트-결과)).
+- **확인되지 않음:**
+  - 실제 사람 녹음에서의 한국어 CER
+  - 긴 오디오와 동시 요청 처리량 (모델 카드의 RTFx는 H100 기준이며 L4 수치는 없습니다)
+  - On-Demand 배포: us-west-2a, 2b에서 용량 부족으로 실패해 성공한 적이 없습니다.
+  - 서울 리전: 이 계정의 ap-northeast-2는 CDK 에셋 버킷이 삭제돼 있어 부트스트랩 복구 전에는 배포할 수 없습니다.
+
+### 배포 중 겪은 문제
+
+- 서울에서 `No bucket named 'cdk-hnb659fds-assets-...'`로 배포 실패 → CDKToolkit 스택은 있는데 에셋 버킷이 없는 상태였습니다. 다른 리전(us-west-2)을 썼습니다.
+- On-Demand `InsufficientInstanceCapacity` → 용량 오류 문구를 재시도 조건에 맞게 고쳤고, Spot으로 배포했습니다.
 
 ## 참고 자료
 

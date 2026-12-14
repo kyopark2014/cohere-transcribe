@@ -50,6 +50,19 @@ DEFAULT_REGION = "ap-northeast-2"
 DEFAULT_IMAGE = "vllm/vllm-openai:cohere-asr-v2"
 DEFAULT_PORT = 8000
 DEFAULT_VOLUME_GB = 100
+# 실제 오류 예: "We currently do not have sufficient g6.xlarge capacity in the Availability Zone ..."
+CAPACITY_MARKERS = (
+    "insufficientinstancecapacity",
+    "insufficient capacity",
+    "do not have sufficient",
+    "capacity in the availability zone",
+    "unsupported",
+    "not supported in your requested availability zone",
+    "no spot capacity",
+    "spot capacity",
+    "maxspotinstancecountexceeded",
+    "spotmaxpricetoolow",
+)
 READY_TIMEOUT_S = 1800
 READY_POLL_S = 15
 
@@ -126,6 +139,8 @@ def build_config(config: dict[str, Any], args: argparse.Namespace) -> dict[str, 
         "hf_token": args.hf_token or os.environ.get("HF_TOKEN") or ec2.get("hf_token") or "",
         "max_num_seqs": args.max_num_seqs or ec2.get("max_num_seqs") or 64,
         "availability_zone": args.availability_zone or "",
+        "spot": args.spot if args.spot is not None else bool(ec2.get("spot", False)),
+        "spot_max_price": args.spot_max_price or ec2.get("spot_max_price") or "",
     }
     config["notes"] = {
         "destroy": "python uninstaller.py --yes",
@@ -230,6 +245,8 @@ def cdk_context_args(config: dict[str, Any]) -> list[str]:
     pairs = {
         "model": config["model"]["hub_id"],
         "instance_type": e["instance_type"],
+        "spot": str(bool(e.get("spot"))).lower(),
+        "spot_max_price": e.get("spot_max_price") or "",
         "availability_zone": e.get("availability_zone") or "",
         "subnet_id": e.get("subnet_id") or "",
         "volume_size_gb": e["volume_size_gb"],
@@ -291,9 +308,7 @@ def deploy_with_az_fallback(config: dict[str, Any], *, lock_az: bool) -> None:
             last_err = exc
             reason = _create_failed_reason(region)
             text = f"{exc} {reason}".lower()
-            if lock_az or not any(
-                m in text for m in ("insufficientinstancecapacity", "insufficient capacity", "unsupported", "not supported")
-            ):
+            if lock_az or not any(m in text for m in CAPACITY_MARKERS):
                 raise
             log(f"AZ {az} 용량/미지원 — 다음 AZ 시도. reason={reason[:200]}")
     if last_err:
@@ -306,9 +321,16 @@ def _create_failed_reason(region: str) -> str:
         events = boto3.client("cloudformation", region_name=region).describe_stack_events(
             StackName=STACK_NAME
         ).get("StackEvents", [])
-        for ev in events:
-            if ev.get("ResourceStatus") == "CREATE_FAILED":
-                return ev.get("ResourceStatusReason") or ""
+        # 롤백 중 다른 리소스의 "취소됨" 이벤트가 섞이므로 용량 오류를 우선 찾는다.
+        reasons = [
+            ev.get("ResourceStatusReason") or ""
+            for ev in events
+            if ev.get("ResourceStatus") == "CREATE_FAILED"
+        ]
+        for r in reasons:
+            if any(m in r.lower() for m in CAPACITY_MARKERS):
+                return r
+        return reasons[0] if reasons else ""
     except ClientError:
         pass
     return ""
@@ -324,6 +346,7 @@ def refresh_config_from_aws(config: dict[str, Any]) -> None:
             "instance_id": out.get("InstanceId"),
             "public_ip": out.get("PublicIp"),
             "private_ip": out.get("PrivateIp"),
+            "spot": out.get("Spot") == "true",
             "availability_zone": out.get("AvailabilityZone") or config["ec2"].get("availability_zone"),
             "security_group_id": out.get("SecurityGroupId"),
             "base_url": out.get("BaseUrl"),
@@ -370,6 +393,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--instance-type", help=f"EC2 타입 (기본: {DEFAULT_INSTANCE_TYPE})")
     p.add_argument("--allowed-cidr", help="API 포트 허용 CIDR (기본: 이 머신 공인 IP/32)")
     p.add_argument("--availability-zone", help="선호 AZ (용량 부족 시 다른 AZ 로 재시도)")
+    p.add_argument("--spot", action=argparse.BooleanOptionalAction, default=None,
+                   help="Spot 인스턴스 사용 (기본: config 값, 없으면 off). 중단되면 인스턴스가 사라집니다")
+    p.add_argument("--spot-max-price", help="Spot 상한 $/hr (생략 시 On-Demand 가격까지)")
     p.add_argument("--lock-az", action="store_true", help="지정 AZ 만 사용")
     p.add_argument("--port", type=int, help=f"API 포트 (기본: {DEFAULT_PORT})")
     p.add_argument("--volume-size-gb", type=int, help=f"루트 EBS GiB (기본: {DEFAULT_VOLUME_GB})")
@@ -395,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
         log(f"account     : {config['account_id']}")
         log(f"region      : {config['region']}")
         log(f"model       : {config['model']['hub_id']}")
-        log(f"instance    : {e['instance_type']}")
+        log(f"instance    : {e['instance_type']} ({'spot' if e.get('spot') else 'on-demand'})")
         log(f"allowed_cidr: {e['allowed_cidr']}")
         log("주의: EC2 는 기동 중 시간당 과금됩니다. 테스트 후 `python uninstaller.py --yes` 로 삭제하세요.")
 

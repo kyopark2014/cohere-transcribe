@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,9 +29,12 @@ CONFIG_PATH = SCRIPT_DIR / "config.json"
 STACK_NAME = "cohere-transcribe-ec2"
 DEFAULT_REGION = "ap-northeast-2"
 
+# 배포마다 달라지는 값. 남겨 두면 다음 설치가 삭제된 배포의 설정을 재사용한다.
+# (특히 api_key: 설치 스크립트는 config 의 키를 재사용하므로 삭제 시 폐기해야 한다.)
 DEPLOYED_FIELDS = (
     "stack_arn", "instance_id", "public_ip", "private_ip", "security_group_id",
-    "base_url", "transcriptions_url", "subnet_id", "deployed_at",
+    "base_url", "transcriptions_url", "subnet_id", "availability_zone",
+    "deployed_at", "api_key",
 )
 
 
@@ -71,6 +75,56 @@ def confirm(prompt: str, *, assume_yes: bool) -> bool:
         return input(f"{prompt} [y/N]: ").strip().lower() in {"y", "yes"}
     except EOFError:
         return False
+
+
+def find_leftovers(region: str) -> list[str]:
+    """삭제 후 남은 프로젝트 리소스를 찾는다 (Project=cohere-transcribe 태그 기준)."""
+    ec2 = boto3.client("ec2", region_name=region)
+    left: list[str] = []
+    f = [{"Name": "tag:Project", "Values": ["cohere-transcribe"]}]
+    for r in ec2.describe_instances(Filters=f)["Reservations"]:
+        for i in r["Instances"]:
+            if i["State"]["Name"] not in ("terminated", "shutting-down"):
+                left.append(f"인스턴스 {i['InstanceId']} ({i['State']['Name']})")
+    for v in ec2.describe_volumes(Filters=f)["Volumes"]:
+        left.append(f"볼륨 {v['VolumeId']} ({v['State']})")
+    for g in ec2.describe_security_groups()["SecurityGroups"]:
+        if g["GroupName"].startswith(STACK_NAME):
+            left.append(f"보안 그룹 {g['GroupId']}")
+    for lt in ec2.describe_launch_templates()["LaunchTemplates"]:
+        if lt["LaunchTemplateName"].startswith("Instance"):
+            tags = {t["Key"]: t["Value"] for t in lt.get("Tags", [])}
+            if tags.get("aws:cloudformation:stack-name") == STACK_NAME:
+                left.append(f"Launch Template {lt['LaunchTemplateId']}")
+    for iam_role in boto3.client("iam").list_roles()["Roles"]:
+        if iam_role["RoleName"].startswith(STACK_NAME):
+            left.append(f"IAM 역할 {iam_role['RoleName']}")
+    return left
+
+
+def wait_spot_requests_closed(region: str, timeout_s: int = 90) -> list[str]:
+    """인스턴스 종료 후 Spot 요청이 closed 가 될 때까지 잠시 대기하고, 남은 요청 id 를 돌려준다."""
+    ec2 = boto3.client("ec2", region_name=region)
+    deadline = time.time() + timeout_s
+    while True:
+        open_reqs = [
+            r["SpotInstanceRequestId"]
+            for r in ec2.describe_spot_instance_requests()["SpotInstanceRequests"]
+            if r["State"] in ("open", "active") and _is_ours(ec2, r.get("InstanceId"))
+        ]
+        if not open_reqs or time.time() >= deadline:
+            return open_reqs
+        time.sleep(5)
+
+
+def _is_ours(ec2: Any, instance_id: str | None) -> bool:
+    if not instance_id:
+        return False
+    try:
+        tags = ec2.describe_instances(InstanceIds=[instance_id])["Reservations"][0]["Instances"][0].get("Tags", [])
+    except (ClientError, IndexError):
+        return False
+    return {t["Key"]: t["Value"] for t in tags}.get("Project") == "cohere-transcribe"
 
 
 def clear_deployed_fields(config: dict[str, Any]) -> None:
@@ -114,6 +168,18 @@ def main(argv: list[str] | None = None) -> int:
                 StackName=STACK_NAME, WaiterConfig={"Delay": 10, "MaxAttempts": 90}
             )
             # 삭제 실패 시 waiter 가 예외를 던지므로 여기 도달하면 성공.
+
+        # 삭제 확인: 스택이 사라졌는지, 남은 리소스가 없는지 직접 조회한다.
+        if stack_status(cfn) is not None:
+            raise RuntimeError(f"스택이 아직 남아 있습니다: {stack_status(cfn)}")
+        open_spot = wait_spot_requests_closed(region)
+        leftovers = find_leftovers(region) + [f"Spot 요청 {r} (열림)" for r in open_spot]
+        if leftovers:
+            log("경고: 남은 리소스가 있습니다 — 콘솔에서 확인해 직접 삭제하세요.")
+            for item in leftovers:
+                log(f"  - {item}")
+        else:
+            log("확인: 남은 인스턴스/볼륨/보안 그룹/Launch Template/IAM 역할/Spot 요청 없음")
 
         clear_deployed_fields(config)
         config["region"] = region

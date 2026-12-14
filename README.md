@@ -214,10 +214,6 @@ cohere-transcribe/
   - On-Demand 배포: us-west-2a, 2b에서 용량 부족으로 실패해 성공한 적이 없습니다.
   - 서울 리전: 이 계정의 ap-northeast-2는 CDK 에셋 버킷이 삭제돼 있어 부트스트랩 복구 전에는 배포할 수 없습니다.
 
-### 배포 중 겪은 문제
-
-- 서울에서 `No bucket named 'cdk-hnb659fds-assets-...'`로 배포 실패 → CDKToolkit 스택은 있는데 에셋 버킷이 없는 상태였습니다. 다른 리전(us-west-2)을 썼습니다.
-- On-Demand `InsufficientInstanceCapacity` → 용량 오류 문구를 재시도 조건에 맞게 고쳤고, Spot으로 배포했습니다.
 
 ## 참고 자료
 
